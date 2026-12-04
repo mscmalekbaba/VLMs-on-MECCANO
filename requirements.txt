@@ -1,0 +1,8 @@
+torch
+transformers
+accelerate
+qwen-vl-utils
+pillow
+numpy
+bitsandbytes   # only for --load_4bit
+scikit-learn
