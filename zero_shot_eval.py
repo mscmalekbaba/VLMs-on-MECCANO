@@ -107,13 +107,53 @@ def build_prompt(names):
 
 
 # ----------------------------------------------------------------------------- model
-def load_model(model_id, load_4bit):
+def add_fp16_overflow_guard(model):
+    """fp16 (T4) can overflow past 65504 to inf in the language model, and the next RMSNorm turns that
+    into NaN. These hooks replace +-inf by +-65504 at the places where it would spread: inputs of the
+    norms and of the MLP down-projection, outputs of o_proj / down_proj and of every decoder layer.
+    Finite values are never changed (they are all within +-65504), so a clip that did not overflow gives
+    exactly the same result as without the guard. Call it after LoRA wrapping or merging. No-op for bf16."""
+    import torch
+
+    M = torch.finfo(torch.float16).max
+
+    def fix(t):
+        return t.clamp(-M, M) if torch.is_tensor(t) and t.dtype == torch.float16 else t
+
+    def pre(mod, args):
+        return (fix(args[0]),) + tuple(args[1:]) if args else None
+
+    def post(mod, inp, out):
+        return (fix(out[0]),) + tuple(out[1:]) if isinstance(out, tuple) else fix(out)
+
+    n = 0
+    for name, m in model.named_modules():
+        parts = name.split(".")
+        if "visual" in parts or not parts[-1]:
+            continue
+        last = parts[-1]
+        if last in ("input_layernorm", "post_attention_layernorm", "norm") or last == "down_proj":
+            m.register_forward_pre_hook(pre)
+            n += 1
+        if last in ("o_proj", "down_proj") or (len(parts) > 1 and parts[-2] == "layers" and last.isdigit()):
+            m.register_forward_hook(post)
+            n += 1
+    return n
+
+
+def load_model(model_id, load_4bit, adapter=None, fp16_guard=True):
+    """Load Qwen2.5-VL. With `adapter` (a folder saved by lora_train.py), the LoRA weights are added;
+    without 4-bit they are merged into the base weights, so latency is the same as the base model."""
     import torch
     from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
 
-    major = torch.cuda.get_device_capability()[0]
-    dtype = torch.bfloat16 if major >= 8 else torch.float16  # T4 has no bf16
-    kwargs = dict(torch_dtype=dtype, attn_implementation="sdpa", device_map="auto")
+    if torch.cuda.is_available():
+        major = torch.cuda.get_device_capability()[0]
+        dtype = torch.bfloat16 if major >= 8 else torch.float16  # T4 has no bf16
+        kwargs = dict(torch_dtype=dtype, attn_implementation="sdpa", device_map="auto")
+    else:  # CPU: only for testing the pipeline with a tiny model
+        dtype = torch.float32
+        kwargs = dict(torch_dtype=dtype, attn_implementation="sdpa")
     if load_4bit:
         from transformers import BitsAndBytesConfig
 
@@ -122,6 +162,14 @@ def load_model(model_id, load_4bit):
         )
     model = Qwen2_5_VLForConditionalGeneration.from_pretrained(model_id, **kwargs).eval()
     processor = AutoProcessor.from_pretrained(model_id)
+    if adapter:
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(model, adapter).eval()
+        if not load_4bit:
+            model = model.merge_and_unload().eval()
+    if fp16_guard and dtype == torch.float16:
+        add_fp16_overflow_guard(model)
     return model, processor
 
 
@@ -204,6 +252,7 @@ def main():
     ap.add_argument("--classes_json", default=None, help="optional {id: name} json if the csv has no class names")
     ap.add_argument("--out_dir", default="results/zero_shot")
     ap.add_argument("--dry_run", action="store_true", help="no model: random answers, to test the pipeline")
+    ap.add_argument("--adapter", default=None, help="LoRA adapter folder from lora_train.py (e.g. .../best_adapter)")
     args = ap.parse_args()
 
     rows = read_split(args.data_dir, args.split)
@@ -219,6 +268,8 @@ def main():
     # Refuse to resume a folder that was produced with different settings.
     run_cfg = dict(model=args.model, split=args.split, num_frames=args.num_frames,
                    max_pixels=args.max_pixels, load_4bit=args.load_4bit)
+    if args.adapter:  # only added when set, so existing zero-shot folders still resume
+        run_cfg["adapter"] = os.path.abspath(args.adapter)
     cfg_path = os.path.join(args.out_dir, "run_config.json")
     if os.path.exists(cfg_path):
         with open(cfg_path) as f:
@@ -252,7 +303,7 @@ def main():
         first = sample_frame_paths(args.data_dir, args.split, rows[0], args.num_frames)[0]
         if not os.path.exists(first):
             raise SystemExit(f"Frame not found: {first}. Check --data_dir and the frame layout.")
-        model, processor = load_model(args.model, args.load_4bit)
+        model, processor = load_model(args.model, args.load_4bit, args.adapter)
 
     rng = random.Random(0)
     consecutive_errors = 0
@@ -287,7 +338,9 @@ def main():
 
     preds = [done[k] for k in done if k in {f"{r['video']}_{r['start']}_{r['end']}_{r['label']}" for r in rows}]
     metrics = compute_metrics(preds, names)
-    metrics["model"] = args.model + (" (4-bit)" if args.load_4bit else "")
+    metrics["model"] = args.model + (" (4-bit)" if args.load_4bit else "") + (" + LoRA" if args.adapter else "")
+    if args.adapter:
+        metrics["adapter"] = os.path.abspath(args.adapter)
     metrics["num_frames"] = args.num_frames
     metrics["max_pixels"] = args.max_pixels
     lat = [p["latency_s"] for p in preds]
@@ -295,6 +348,7 @@ def main():
     if not args.dry_run:
         import torch
 
+    if not args.dry_run and torch.cuda.is_available():
         metrics["peak_gpu_mem_gb"] = round(torch.cuda.max_memory_allocated() / 1e9, 2)
     with open(os.path.join(args.out_dir, "metrics.json"), "w") as f:
         json.dump(metrics, f, indent=2)
